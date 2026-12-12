@@ -1,20 +1,13 @@
 # Wox Firefox extension
 
+Search open tabs in [Wox](https://github.com/Wox-launcher/Wox) and switch to them with Enter.
 
+1. Install the [official extension](https://addons.mozilla.org/en-US/firefox/addon/wox/) and a desktop Wox release with native browser integration.
+2. In Wox’s Browser plugin settings, enable **Connect browser extensions**.
+3. Type `browser` followed by a tab title or URL in Wox.
 
-After installing this Firefox add-on, you can search opened tabs and switch to them from [Wox](https://github.com/Wox-launcher/Wox).
+The background extension connects through Native Messaging and automatically retries when Wox starts later or restarts. Open the popup to check its status or retry immediately.
 
-This add-on uses the same WebSocket protocol as [Wox.Chrome.Extension](https://github.com/Wox-launcher/Wox.Chrome.Extension), so it works with the existing Wox `browser` system plugin.
+## Local build
 
-# Install
-
-https://addons.mozilla.org/en-US/firefox/addon/wox/
-
-
-# Usage
-
-1. Install and run [Wox](https://github.com/Wox-launcher/Wox).
-2. Install this add-on and confirm the popup shows `Connected: yes`.
-3. In Wox, type `browser` plus part of a tab title or URL, then press Enter to switch to that tab.
-
-The default WebSocket port is `34988`. If you change the port in Wox plugin settings, set the same value in this add-on's popup.
+Run `npm ci` and `npm run build`. In `about:debugging#/runtime/this-firefox`, load `dist/manifest.json` as a temporary add-on.

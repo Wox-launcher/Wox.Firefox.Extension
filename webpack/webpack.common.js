@@ -7,8 +7,9 @@ module.exports = {
         background: path.join(srcDir, "background.ts"),
     },
     output: {
-        path: path.join(__dirname, "../dist/js"),
-        filename: "[name].js",
+        path: path.join(__dirname, "../dist"),
+        filename: "js/[name].js",
+        clean: true,
         publicPath: "",
     },
     module: {
@@ -25,7 +26,7 @@ module.exports = {
     },
     plugins: [
         new CopyPlugin({
-            patterns: [{from: ".", to: "../", context: "public"}],
+            patterns: [{from: ".", to: ".", context: "public"}],
             options: {},
         }),
     ],

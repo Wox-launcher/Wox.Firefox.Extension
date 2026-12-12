@@ -1,185 +1,141 @@
-import {DEFAULT_SERVER_PORT} from "./const";
+const hostName = "com.woxlauncher.browser";
+const retryAlarm = "wox-native-reconnect";
+type Status = "offline" | "connecting" | "online";
 
-let ws: WebSocket | null = null;
-let lastPongTime = 0;
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let lastError = "";
-let lastUrl = "";
-let keepAlive = false;
+let port: chrome.runtime.Port | undefined;
+let connectionStatus: Status = "offline";
+let detail = "";
+let attemptStarted = 0;
+const popups = new Set<chrome.runtime.Port>();
 
-export interface Message {
-    method: string;
-    data: string;
+function publish(next: Status, message = "") {
+    connectionStatus = next;
+    detail = message;
+    for (const popup of popups) popup.postMessage({status: connectionStatus, detail});
 }
 
-export interface OpenTabData {
-    tabId: number;
-    tabIndex: number;
-    windowId: number;
+// A browser alarm survives a suspended MV3 worker. Keep it armed until Core
+// acknowledges the handshake, including when the native host cannot be started.
+function armRetry() {
+    chrome.alarms.get(retryAlarm, (alarm) => {
+        if (!alarm && connectionStatus !== "online") {
+            chrome.alarms.create(retryAlarm, {periodInMinutes: 1});
+        }
+    });
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-    if (msg.method === "isConnected") {
-        sendResponse(getConnectionSnapshot());
+function browserID(): string {
+    const nav = navigator as Navigator & {brave?: unknown; userAgentData?: {brands: Array<{brand: string}>}};
+    if (/Firefox\//.test(nav.userAgent)) return "firefox";
+    if (/Edg\//.test(nav.userAgent)) return "edge";
+    if (/OPR\//.test(nav.userAgent)) return "opera";
+    if (nav.brave) return "brave";
+    const brands = nav.userAgentData?.brands;
+    if (brands?.some(({brand}) => brand === "Chromium") && !brands.some(({brand}) => brand === "Google Chrome")) return "chromium";
+    return "chrome";
+}
+
+function connect() {
+    if (port) return;
+    publish("connecting");
+    attemptStarted = Date.now();
+    armRetry();
+    let current: chrome.runtime.Port;
+    try {
+        current = chrome.runtime.connectNative(hostName);
+    } catch (error) {
+        publish("offline", String(error));
         return;
     }
-    if (msg.method === "connectNow") {
-        const port = typeof msg.data === "string" && msg.data ? msg.data : DEFAULT_SERVER_PORT;
-        openSocket(port);
-        sendResponse(getConnectionSnapshot());
-    }
-});
-
-chrome.storage.onChanged.addListener((changes, namespace) => {
-    if ((namespace === "local" || namespace === "sync") && changes.port) {
-        console.log("port changed, reconnecting to the server");
-        openSocket(changes.port.newValue || DEFAULT_SERVER_PORT);
-    }
-});
-
-setInterval(() => {
-    sendMsg({
-        method: "ping",
-        data: new Date().toLocaleTimeString(),
+    port = current;
+    current.onDisconnect.addListener(() => {
+        const reason = chrome.runtime.lastError?.message;
+        if (port !== current) return;
+        port = undefined;
+        publish("offline", reason);
+        armRetry();
     });
-}, 1000);
+    current.onMessage.addListener((message) => {
+        if (port !== current) return;
+        if (message.method === "ready") {
+            chrome.alarms.clear(retryAlarm);
+            publish("online");
+            syncTabs();
+        } else if (message.method === "highlightTab") {
+            const {tabId, windowId} = message.data;
+            chrome.tabs.update(tabId, {active: true}, () => {
+                if (!chrome.runtime.lastError) chrome.windows.update(windowId, {focused: true});
+            });
+        } else if (message.method === "openUrl") {
+            chrome.tabs.create({url: message.data});
+        }
+    });
+    current.postMessage({method: "hello", data: browserID()});
+}
 
-setInterval(() => {
-    chrome.tabs.query({}, (tabs) => {
-        sendMsg({
-            method: "tabs",
-            data: JSON.stringify(
-                tabs.map((tab) => {
-                    return {
-                        tabId: tab.id || -1,
-                        windowId: tab.windowId || -1,
-                        tabIndex: tab.index || -1,
-                        title: tab.title || "",
-                        url: tab.url || "",
-                        pinned: tab.pinned || false,
-                        highlighted: tab.highlighted || tab.active || false,
-                        browser: "firefox",
-                    };
-                })
-            ),
+// Coalesce events arriving during a snapshot. A previous connection's
+// asynchronous query must never overwrite tabs after a reconnect.
+let syncing = false;
+let dirty = false;
+function syncTabs() {
+    const current = port;
+    if (!current || connectionStatus !== "online") return;
+    if (syncing) {
+        dirty = true;
+        return;
+    }
+    syncing = true;
+    chrome.windows.getLastFocused({}, (win) => {
+        const focused = !chrome.runtime.lastError && win?.focused ? win.id : undefined;
+        chrome.tabs.query({}, (tabs) => {
+            if (!chrome.runtime.lastError && current === port) {
+                current.postMessage({method: "tabs", data: tabs.map((tab) => ({
+                    tabId: tab.id, windowId: tab.windowId, tabIndex: tab.index,
+                    title: tab.title, url: tab.url, pinned: tab.pinned,
+                    highlighted: tab.active && tab.windowId === focused,
+                }))});
+            }
+            syncing = false;
+            if (dirty) {
+                dirty = false;
+                syncTabs();
+            }
         });
     });
-}, 1000);
-
-function getStorage() {
-    return chrome.storage.local;
 }
 
-function isSocketOpen() {
-    return !!ws && ws.readyState === WebSocket.OPEN;
-}
-
-function getConnectionSnapshot() {
-    return {
-        connected: isSocketOpen() || (lastPongTime > 0 && new Date().getTime() - lastPongTime < 3000),
-        readyState: ws ? ws.readyState : -1,
-        lastError,
-        lastUrl,
-        lastPongTime,
-    };
-}
-
-function persistConnectionSnapshot() {
-    getStorage().set({connectionStatus: getConnectionSnapshot()});
-}
-
-function openSocket(port: string = DEFAULT_SERVER_PORT) {
-    keepAlive = true;
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(connect);
+chrome.alarms.onAlarm.addListener(({name}) => {
+    if (name !== retryAlarm || connectionStatus === "online") return;
+    if (port && Date.now() - attemptStarted >= 60_000) {
+        const stale = port;
+        port = undefined;
+        stale.disconnect();
     }
+    connect();
+});
+chrome.tabs.onCreated.addListener(syncTabs);
+chrome.tabs.onUpdated.addListener((_id, changes) => {
+    if ("url" in changes || "title" in changes || "pinned" in changes) syncTabs();
+});
+chrome.tabs.onActivated.addListener(syncTabs);
+chrome.tabs.onRemoved.addListener(syncTabs);
+chrome.tabs.onMoved.addListener(syncTabs);
+chrome.tabs.onAttached.addListener(syncTabs);
+chrome.tabs.onDetached.addListener(syncTabs);
+chrome.tabs.onReplaced?.addListener(syncTabs);
+chrome.windows.onFocusChanged.addListener(syncTabs);
 
-    const url = "ws://127.0.0.1:" + port + "/ws";
-    lastUrl = url;
-    lastError = "";
-    console.log("connecting to the server:", url);
-    persistConnectionSnapshot();
-
-    try {
-        if (ws) {
-            ws.onclose = null;
-            ws.close();
-        }
-        ws = new WebSocket(url);
-    } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        console.error("failed to create websocket:", err);
-        persistConnectionSnapshot();
-        scheduleReconnect(port);
-        return;
-    }
-
-    ws.onopen = () => {
-        lastError = "";
-        console.log("connected to the server");
-        persistConnectionSnapshot();
-    };
-    ws.onerror = () => {
-        lastError = "websocket error: " + lastUrl;
-        console.error("websocket error:", lastUrl);
-        persistConnectionSnapshot();
-    };
-    ws.onmessage = (event) => {
-        const msg = JSON.parse(event.data) as Message;
-        console.log("message from server:", msg);
-        if (msg.method === "pong") {
-            lastPongTime = new Date().getTime();
-            persistConnectionSnapshot();
-        }
-        if (msg.method === "highlightTab") {
-            highlightTab(JSON.parse(msg.data) as OpenTabData);
-        }
-        if (msg.method === "openUrl") {
-            chrome.tabs.create({url: msg.data}, (tab) => {
-                console.log("opened url:", msg.data, "tab:", tab);
-            });
-        }
-    };
-    ws.onclose = (event) => {
-        lastError = `websocket closed code=${event.code} reason=${event.reason || "n/a"}`;
-        console.log("disconnected from the server", lastError);
-        persistConnectionSnapshot();
-        scheduleReconnect(port);
-    };
-}
-
-function scheduleReconnect(port: string) {
-    if (!keepAlive) {
-        return;
-    }
-    reconnectTimer = setTimeout(() => {
-        openSocket(port);
-    }, 3000);
-}
-
-function highlightTab(tab: OpenTabData) {
-    chrome.tabs.highlight({tabs: [tab.tabIndex], windowId: tab.windowId}, () => {
-        if (chrome.runtime.lastError && tab.tabId >= 0) {
-            chrome.tabs.update(tab.tabId, {active: true}, () => {
-                chrome.windows.update(tab.windowId, {focused: true});
-            });
-            return;
-        }
-        chrome.windows.update(tab.windowId, {focused: true});
-        console.log("highlighted tab:", tab);
+// The popup subscribes to state; closing it only removes the subscriber.
+chrome.runtime.onConnect.addListener((popup) => {
+    if (popup.name !== "status") return;
+    popups.add(popup);
+    popup.onDisconnect.addListener(() => popups.delete(popup));
+    popup.onMessage.addListener((message) => {
+        if (message.method === "retry") connect();
     });
-}
+    popup.postMessage({status: connectionStatus, detail});
+});
 
-function sendMsg(msg: Message) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(msg));
-    }
-}
-
-const root = window as Window & {
-    openSocket?: typeof openSocket;
-    getConnectionSnapshot?: typeof getConnectionSnapshot;
-};
-root.openSocket = openSocket;
-root.getConnectionSnapshot = getConnectionSnapshot;
+connect();
